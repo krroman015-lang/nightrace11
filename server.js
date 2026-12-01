@@ -3,6 +3,7 @@
 const http = require('http'), fs = require('fs'), path = require('path'), crypto = require('crypto');
 const PORT = process.env.PORT || 3000;
 const DATA = process.env.DATA_FILE || path.join(__dirname, 'data.json');
+const ADMIN_KEY = process.env.ADMIN_KEY || 'dan123'; // секрет админа (лучше задать в переменных Render)
 const FEE = 0.05; // комиссия 5% с продаж за монеты R
 
 let db = { players: {}, offers: {}, nextId: 1, nicks: {} };
@@ -75,7 +76,7 @@ function tickRoom(r) { const now = Date.now();
   if (!r.players[r.host]) r.host = ids[0];
   if (r.status === 'racing' && now > r.startAt && ids.every(id => !r.players[id].alive)) r.status = 'done'; }
 function view(r) { const now = Date.now(); return { code: r.code, host: (db.players[r.host] || {}).nick || '', status: r.status, seed: r.seed, map: r.map, startAt: r.startAt, now,
-  players: Object.keys(r.players).map(id => { const pl = r.players[id], p = db.players[id] || {}; return { nick: p.nick || '?', dist: pl.dist, px: pl.px, alive: pl.alive, online: now - pl.seen < 15000, host: id === r.host }; }) }; }
+  players: Object.keys(r.players).map(id => { const pl = r.players[id], p = db.players[id] || {}; return { nick: p.nick || '?', dist: pl.dist, px: pl.px, alive: pl.alive, online: now - pl.seen < 15000, host: id === r.host, v: p.adm ? 1 : 0, wx: pl.wx, wz: pl.wz, wh: pl.wh }; }), max: r.max || 5, ow: r.ow ? 1 : 0 }; }
 setInterval(() => { const lim = Date.now() - 36e5; for (const c in rooms) { tickRoom(rooms[c]); if (rooms[c] && rooms[c].created < lim) delete rooms[c]; } }, 6e4);
 
 const routes = {
@@ -117,7 +118,7 @@ const routes = {
   friends(b, p) { const now = Date.now();
     p.invites = p.invites.filter(i => now - i.t < 3e5 && rooms[i.code] && rooms[i.code].status === 'lobby');
     const name = id => db.players[id] ? db.players[id].nick : '?';
-    return [200, { ok: 1, me: p.nick, friends: p.friends.filter(id => db.players[id]).map(id => ({ nick: name(id), online: online(db.players[id]) })).sort((a, b) => b.online - a.online),
+    return [200, { ok: 1, me: p.nick, friends: p.friends.filter(id => db.players[id]).map(id => ({ nick: name(id), online: online(db.players[id]), v: db.players[id].adm ? 1 : 0 })).sort((a, b) => b.online - a.online),
       inc: p.inc.filter(id => db.players[id]).map(name), out: p.out.filter(id => db.players[id]).map(name), invites: p.invites.map(i => ({ code: i.code, from: i.from })) }]; },
   'friend/add'(b, p) { const t = byNick(b.nick); if (!t) return [409, { err: 'Игрок с таким ником не найден' }]; if (t.id === p.id0) return [409, { err: 'Это ты сам :)' }];
     if (p.friends.includes(t.id)) return [409, { err: 'Вы уже друзья' }];
@@ -132,22 +133,25 @@ const routes = {
   'room/create'(b, p) { leaveRoom(p); if (Object.keys(rooms).length > 3000) return [503, { err: 'Сервер занят, попробуй позже' }];
     let code; do { code = Array.from({ length: 4 }, () => CODE_CH[Math.floor(Math.random() * CODE_CH.length)]).join(''); } while (rooms[code]);
     const m = Number.isInteger(b.map) && b.map >= 0 && b.map < 20 ? b.map : 0;
-    const r = rooms[code] = { code, host: p.id0, seed: crypto.randomInt(1, 2 ** 31 - 1), map: m, status: 'lobby', startAt: 0, created: Date.now(), players: {} };
+    const mx = Number.isInteger(b.max) ? Math.max(2, Math.min(5, b.max)) : 5;
+    const r = rooms[code] = { code, host: p.id0, seed: crypto.randomInt(1, 2 ** 31 - 1), map: m, max: mx, ow: b.ow ? 1 : 0, status: 'lobby', startAt: 0, created: Date.now(), players: {} };
     r.players[p.id0] = newRP(); p.room = code; return [200, { ok: 1, room: view(r) }]; },
   'room/join'(b, p) { const code = String(b.code || '').trim().toUpperCase(), r = rooms[code]; if (!r) return [409, { err: 'Заезд с таким кодом не найден' }];
     if (r.players[p.id0]) { return [200, { ok: 1, room: view(r) }]; }
     if (r.status !== 'lobby') return [409, { err: 'Заезд уже идёт' }];
-    if (Object.keys(r.players).length >= 6) return [409, { err: 'В заезде максимум 6 игроков' }];
+    if (Object.keys(r.players).length >= (r.max || 5)) return [409, { err: 'В заезде максимум ' + (r.max || 5) + ' игроков' }];
     leaveRoom(p); r.players[p.id0] = newRP(); p.room = code; return [200, { ok: 1, room: view(r) }]; },
   'room/leave'(b, p) { leaveRoom(p); return [200, { ok: 1 }]; },
   'room/state'(b, p) { const r = myRoom(b, p); if (!r) return [409, { err: 'Комната закрыта' }]; r.players[p.id0].seen = Date.now(); tickRoom(r); return [200, { ok: 1, room: view(r) }]; },
   'room/progress'(b, p) { const r = myRoom(b, p); if (!r) return [409, { err: 'Комната закрыта' }]; const now = Date.now(), pl = r.players[p.id0]; pl.seen = now;
-    if (r.status === 'racing' && now >= r.startAt && pl.alive) { const d = Number(b.dist); if (Number.isFinite(d)) pl.dist = Math.max(pl.dist, Math.min(1e6, Math.floor(d))); pl.px = Math.max(-6, Math.min(6, Number(b.px) || 0)); if (!b.alive) pl.alive = false; }
+    if (r.status === 'racing' && now >= r.startAt && pl.alive) { const d = Number(b.dist); if (Number.isFinite(d)) pl.dist = Math.max(pl.dist, Math.min(1e6, Math.floor(d))); pl.px = Math.max(-6, Math.min(6, Number(b.px) || 0)); if (!b.alive) pl.alive = false;
+      const wx = Number(b.wx), wz = Number(b.wz), wh = Number(b.wh); if (Number.isFinite(wx) && Number.isFinite(wz)) { pl.wx = Math.max(-1e5, Math.min(1e5, wx)); pl.wz = Math.max(-1e5, Math.min(1e5, wz)); pl.wh = Number.isFinite(wh) ? wh : 0; } }
     tickRoom(r); return [200, { ok: 1, room: view(r) }]; },
   'room/start'(b, p) { const r = myRoom(b, p); if (!r) return [409, { err: 'Комната закрыта' }]; if (r.host !== p.id0) return [409, { err: 'Стартовать может только хозяин заезда' }];
     if (r.status !== 'lobby') return [409, { err: 'Заезд уже идёт' }];
     tickRoom(r); if (Object.keys(r.players).length < 2) return [409, { err: 'Нужно минимум 2 игрока' }];
     if (Number.isInteger(b.map) && b.map >= 0 && b.map < 20) r.map = b.map;
+    if (b.ow != null) r.ow = b.ow ? 1 : 0;
     r.status = 'racing'; r.startAt = Date.now() + 5000; for (const id in r.players) Object.assign(r.players[id], { dist: 0, px: 0, alive: true, seen: Date.now() });
     return [200, { ok: 1, room: view(r) }]; },
   'room/again'(b, p) { const r = myRoom(b, p); if (!r) return [409, { err: 'Комната закрыта' }]; if (r.host !== p.id0) return [409, { err: 'Только хозяин заезда' }];
@@ -156,6 +160,22 @@ const routes = {
   'room/invite'(b, p) { const r = myRoom(b, p); if (!r) return [409, { err: 'Сначала создай заезд' }]; if (r.status !== 'lobby') return [409, { err: 'Заезд уже идёт' }];
     const t = byNick(b.nick); if (!t || !p.friends.includes(t.id)) return [409, { err: 'Приглашать можно только друзей' }];
     t.p.invites = t.p.invites.filter(i => i.code !== r.code); t.p.invites.push({ code: r.code, from: p.nick, t: Date.now() }); return [200, { ok: 1 }]; },
+  stats(b, p) { const td = Number(b.td), best = Number(b.best);
+    if (Number.isFinite(td) && td >= 0) p.td = Math.min(1e9, Math.floor(td));
+    if (Number.isFinite(best) && best >= 0) p.best = Math.min(1e7, Math.floor(best));
+    if (Array.isArray(b.own)) p.own = b.own.filter(isSkin).slice(0, 200);
+    if (Number.isInteger(b.eq) && b.eq >= 0 && b.eq <= 500) p.eq = b.eq;
+    if (b.adm === 1) p.adm = 1;
+    save(); return [200, { ok: 1 }]; },
+  profile(b, p) { const t = byNick(b.nick);
+    if (!t) return [409, { err: 'Игрок не найден' }];
+    if (t.id !== p.id0 && !p.friends.includes(t.id)) return [409, { err: 'Не друг' }];
+    return [200, { ok: 1, profile: { td: t.p.td || 0, best: t.p.best || 0, own: t.p.own || [], eq: t.p.eq || 0, v: t.p.adm ? 1 : 0 } }]; },
+  online(b, p) { let n = 0; for (const id in db.players) if (online(db.players[id])) n++; return [200, { ok: 1, count: n }]; },
+  'admin/give'(b, p) { if (typeof b.adm !== 'string' || !eq(b.adm, ADMIN_KEY)) return [409, { err: 'Не админ' }];
+    return [200, once(p, b, () => { const t = byNick(b.nick); if (!t) return { err: 'Игрок не найден' };
+      const a = Number(b.amount); if (!Number.isInteger(a) || a < 1 || a > 1e8) return { err: 'Сумма от 1 до 100 000 000' };
+      give(t.p, 'R', a); p.adm = 1; save(); return { ok: 1, nick: t.p.nick }; })]; },
   claim(b, p) { return [200, { ok: 1, inbox: p.inbox }]; },
   ack(b, p) { const n = Number(b.seq) || 0; p.inbox = p.inbox.filter(e => e.seq > n); save(); return [200, { ok: 1 }]; }
 };
